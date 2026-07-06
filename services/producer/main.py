@@ -121,6 +121,13 @@ def main():
         
     try:
         sqs = get_sqs_client()
+        # Auto-create queues if running locally on LocalStack
+        if LOCALSTACK_ENDPOINT:
+            try:
+                logger.info("LocalStack environment detected. Auto-creating 'orders' SQS queue...")
+                sqs.create_queue(QueueName="orders")
+            except Exception as q_err:
+                logger.warning(f"Could not auto-create SQS queue in LocalStack: {q_err}")
     except Exception as e:
         logger.error(f"Failed to initialize SQS client: {e}")
         sys.exit(1)

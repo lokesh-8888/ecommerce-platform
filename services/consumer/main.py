@@ -251,6 +251,14 @@ def get_queue_depth_sync() -> int:
 async def sqs_ingestion_worker():
     logger.info("SQS Ingestion background worker started")
     
+    if LOCALSTACK_ENDPOINT:
+        try:
+            logger.info("LocalStack detected in consumer. Auto-creating 'orders' and 'orders-dlq' queues...")
+            sqs_client.create_queue(QueueName="orders")
+            sqs_client.create_queue(QueueName="orders-dlq")
+        except Exception as e:
+            logger.warning(f"Consumer failed to auto-create SQS queues in LocalStack: {e}")
+            
     if not SQS_QUEUE_URL:
         logger.error("SQS_QUEUE_URL not defined. Worker stopping.")
         return
