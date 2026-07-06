@@ -17,7 +17,7 @@ spec:
     spec:
       containers:
       - name: producer
-        image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/ecommerce-producer:latest
+        image: 123456789012.dkr.ecr.ap-south-1.amazonaws.com/ecommerce-producer:latest
         imagePullPolicy: IfNotPresent
         env:
         - name: SQS_QUEUE_URL

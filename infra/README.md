@@ -40,7 +40,7 @@ terraform apply
 ### 4. Configure local Access (kubectl)
 Once EKS is created, update your local Kubeconfig credentials to access the cluster:
 ```bash
-aws eks update-kubeconfig --region us-east-1 --name ecommerce-platform
+aws eks update-kubeconfig --region ap-south-1 --name ecommerce-platform
 ```
 
 ---

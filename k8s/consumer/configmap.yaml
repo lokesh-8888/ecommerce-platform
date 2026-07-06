@@ -4,7 +4,7 @@ metadata:
   name: ecommerce-consumer-config
   namespace: ecommerce
 data:
-  SQS_QUEUE_URL: "https://sqs.us-east-1.amazonaws.com/123456789012/orders"
-  DLQ_QUEUE_URL: "https://sqs.us-east-1.amazonaws.com/123456789012/orders-dlq"
-  AWS_DEFAULT_REGION: "us-east-1"
+  SQS_QUEUE_URL: "https://sqs.ap-south-1.amazonaws.com/123456789012/orders"
+  DLQ_QUEUE_URL: "https://sqs.ap-south-1.amazonaws.com/123456789012/orders-dlq"
+  AWS_DEFAULT_REGION: "ap-south-1"
   LOG_LEVEL: "INFO"
