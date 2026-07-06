@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ecommerce-producer-config
+  namespace: ecommerce
+data:
+  SQS_QUEUE_URL: "https://sqs.us-east-1.amazonaws.com/123456789012/orders"
+  AWS_DEFAULT_REGION: "us-east-1"
+  PRODUCER_INTERVAL_SECONDS: "3.0"
+  LOG_LEVEL: "INFO"

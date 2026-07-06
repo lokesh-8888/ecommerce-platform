@@ -1,0 +1,67 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ecommerce-producer
+  namespace: ecommerce
+  labels:
+    app: ecommerce-producer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ecommerce-producer
+  template:
+    metadata:
+      labels:
+        app: ecommerce-producer
+    spec:
+      containers:
+      - name: producer
+        image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/ecommerce-producer:latest
+        imagePullPolicy: IfNotPresent
+        env:
+        - name: SQS_QUEUE_URL
+          valueFrom:
+            configMapKeyRef:
+              name: ecommerce-producer-config
+              key: SQS_QUEUE_URL
+        - name: AWS_DEFAULT_REGION
+          valueFrom:
+            configMapKeyRef:
+              name: ecommerce-producer-config
+              key: AWS_DEFAULT_REGION
+        - name: PRODUCER_INTERVAL_SECONDS
+          valueFrom:
+            configMapKeyRef:
+              name: ecommerce-producer-config
+              key: PRODUCER_INTERVAL_SECONDS
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: ecommerce-aws-secrets
+              key: AWS_ACCESS_KEY_ID
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: ecommerce-aws-secrets
+              key: AWS_SECRET_ACCESS_KEY
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+        livenessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - "find healthcheck.txt -mmin -1 | grep -q ."
+          initialDelaySeconds: 10
+          periodSeconds: 15
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: false  # Needs to write healthcheck.txt

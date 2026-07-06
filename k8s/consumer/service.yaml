@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ecommerce-consumer-service
+  namespace: ecommerce
+  labels:
+    app: ecommerce-consumer
+spec:
+  type: ClusterIP
+  selector:
+    app: ecommerce-consumer
+  ports:
+  - name: http
+    port: 8000
+    targetPort: 8000

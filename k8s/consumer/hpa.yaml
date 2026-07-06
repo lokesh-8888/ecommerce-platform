@@ -1,0 +1,29 @@
+# HorizontalPodAutoscaler for the consumer service.
+# This HPA scales consumer pods between 1 and 5 based on CPU utilization.
+#
+# FUTURE IMPROVEMENT:
+# In a real-world event-driven architecture, CPU utilization is often a lagging or inaccurate indicator of load.
+# Instead of CPU, we should scale this consumer based on SQS Queue Depth (e.g. number of messages waiting to be processed).
+# This can be achieved by installing KEDA (Kubernetes Event-driven Autoscaling) in the cluster and deploying a 
+# ScaledObject that uses the AWS SQS scaler. KEDA will poll the Queue Depth metrics directly and scale the deployment to 
+# zero when the queue is empty, and scale up aggressively when messages flood the queue.
+
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: ecommerce-consumer-hpa
+  namespace: ecommerce
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ecommerce-consumer
+  minReplicas: 1
+  maxReplicas: 5
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 60
