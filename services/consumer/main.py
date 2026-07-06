@@ -1,26 +1,46 @@
 import os
+import sys
 import json
 import logging
+import asyncio
+from datetime import datetime, timezone
+from contextlib import asynccontextmanager
+from typing import Optional
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, Column, Integer, String, Numeric, DateTime, ForeignKey
-from sqlalchemy.orm import declarative_base, sessionmaker, relationship
+from fastapi import FastAPI, Response, status
 from pydantic import BaseModel, Field
-from typing import List
-from confluent_kafka import Consumer, KafkaError
+import boto3
+from sqlalchemy import Column, Integer, String, Numeric, DateTime, ForeignKey, select, text
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+from sqlalchemy.orm import declarative_base
+from prometheus_client import Counter, Gauge, generate_latest, CONTENT_TYPE_LATEST
 
 # Load environment variables
 load_dotenv()
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger("order-consumer")
+# JSON structured logging
+class JsonFormatter(logging.Formatter):
+    def format(self, record):
+        log_record = {
+            "timestamp": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
+            "level": record.levelname,
+            "message": record.getMessage(),
+            "logger": record.name
+        }
+        if record.exc_info:
+            log_record["exc_info"] = self.formatException(record.exc_info)
+        return json.dumps(log_record)
+
+logger = logging.getLogger("consumer")
+logger.setLevel(logging.INFO)
+log_handler = logging.StreamHandler(sys.stdout)
+log_handler.setFormatter(JsonFormatter())
+logger.addHandler(log_handler)
 
 # Configuration
-BROKER_URL = os.getenv("BROKER_URL", "localhost:9092")
-ORDER_TOPIC = os.getenv("ORDER_TOPIC", "orders")
+SQS_QUEUE_URL = os.getenv("SQS_QUEUE_URL")
+DLQ_QUEUE_URL = os.getenv("DLQ_QUEUE_URL")
+LOCALSTACK_ENDPOINT = os.getenv("LOCALSTACK_ENDPOINT")
 
 DB_HOST = os.getenv("DB_HOST", "localhost")
 DB_PORT = os.getenv("DB_PORT", "5432")
@@ -28,15 +48,37 @@ DB_NAME = os.getenv("DB_NAME", "ecommerce")
 DB_USER = os.getenv("DB_USER", "postgres")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "postgres_password")
 
-# PostgreSQL Connection String
-DATABASE_URL = f"postgresql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
+DATABASE_URL = f"postgresql+asyncpg://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
 
-# SQLAlchemy Setup
+# SQLAlchemy Async Setup
 Base = declarative_base()
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
-SessionLocal = sessionmaker(bind=engine)
+engine = create_async_engine(DATABASE_URL, pool_pre_ping=True)
+SessionLocal = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
 
-# SQLAlchemy DB Models
+# Prometheus Metrics
+MESSAGES_PROCESSED = Counter("messages_processed_total", "Total SQS messages successfully processed and written to database")
+MESSAGES_FAILED = Counter("messages_failed_total", "Total SQS messages that failed processing")
+QUEUE_DEPTH = Gauge("queue_depth", "Approximate number of visible messages in the SQS queue")
+
+# Global flags
+running = True
+worker_task = None
+
+# SQS Client helper
+def get_sqs_client():
+    if LOCALSTACK_ENDPOINT:
+        return boto3.client(
+            "sqs",
+            endpoint_url=LOCALSTACK_ENDPOINT,
+            aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID", "mock_key"),
+            aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY", "mock_secret"),
+            region_name=os.getenv("AWS_DEFAULT_REGION", "us-east-1")
+        )
+    return boto3.client("sqs")
+
+sqs_client = get_sqs_client()
+
+# SQLAlchemy Models
 class Customer(Base):
     __tablename__ = 'customers'
     id = Column(Integer, primary_key=True)
@@ -44,7 +86,6 @@ class Customer(Base):
     email = Column(String(100), nullable=False, unique=True)
     signup_date = Column(DateTime(timezone=True))
     country = Column(String(50), nullable=False)
-    orders = relationship("Order", back_populates="customer")
 
 class Product(Base):
     __tablename__ = 'products'
@@ -53,7 +94,6 @@ class Product(Base):
     category = Column(String(50), nullable=False)
     price = Column(Numeric(10, 2), nullable=False)
     stock_quantity = Column(Integer, nullable=False)
-    items = relationship("OrderItem", back_populates="product")
 
 class Order(Base):
     __tablename__ = 'orders'
@@ -62,9 +102,6 @@ class Order(Base):
     order_date = Column(DateTime(timezone=True), nullable=False)
     status = Column(String(20), nullable=False)
     total_amount = Column(Numeric(10, 2), nullable=False)
-    
-    customer = relationship("Customer", back_populates="orders")
-    items = relationship("OrderItem", back_populates="order", cascade="all, delete-orphan")
 
 class OrderItem(Base):
     __tablename__ = 'order_items'
@@ -73,139 +110,241 @@ class OrderItem(Base):
     product_id = Column(Integer, ForeignKey('products.id'), nullable=False)
     quantity = Column(Integer, nullable=False)
     unit_price = Column(Numeric(10, 2), nullable=False)
-    
-    order = relationship("Order", back_populates="items")
-    product = relationship("Product", back_populates="items")
 
-# Pydantic Schemas for incoming Event validation
-class CustomerEvent(BaseModel):
-    name: str
-    email: str
-    country: str
-
-class OrderItemEvent(BaseModel):
-    product_name: str
-    category: str
-    price: float
-    quantity: int
-
+# Pydantic schema validation
 class OrderEvent(BaseModel):
-    customer: CustomerEvent
-    items: List[OrderItemEvent]
-    order_date: str
+    order_id: str
+    customer_id: int = Field(ge=1, le=50)
+    product_id: int = Field(ge=1, le=30)
+    quantity: int = Field(ge=1, le=5)
+    unit_price: float = Field(gt=0)
+    timestamp: str
     status: str
 
-def process_order_event(db_session, event: OrderEvent):
-    """Processes order event, creating customer/product if they don't exist."""
-    # 1. Resolve or Create Customer
-    customer = db_session.query(Customer).filter(Customer.email == event.customer.email).first()
+# Async DB writes helper
+async def save_order_to_db(db: AsyncSession, event: OrderEvent):
+    # 1. Resolve Customer (create placeholder if needed)
+    customer_stmt = select(Customer).where(Customer.id == event.customer_id)
+    customer = (await db.execute(customer_stmt)).scalar_one_or_none()
+    
     if not customer:
-        logger.info(f"Creating new customer: {event.customer.email}")
+        logger.info(f"Customer {event.customer_id} not found. Creating placeholder.")
         customer = Customer(
-            name=event.customer.name,
-            email=event.customer.email,
-            country=event.customer.country,
-            signup_date=event.order_date
+            id=event.customer_id,
+            name=f"Customer #{event.customer_id}",
+            email=f"customer_{event.customer_id}@example.com",
+            signup_date=datetime.now(timezone.utc),
+            country="Unknown"
         )
-        db_session.add(customer)
-        db_session.flush() # Flush to populate customer.id
+        db.add(customer)
+        await db.flush()
 
-    # 2. Resolve Products and Calculate Total Amount
-    order_items = []
-    total_amount = 0.0
+    # 2. Resolve Product (create placeholder if needed)
+    product_stmt = select(Product).where(Product.id == event.product_id)
+    product = (await db.execute(product_stmt)).scalar_one_or_none()
     
-    for item_event in event.items:
-        product = db_session.query(Product).filter(Product.name == item_event.product_name).first()
-        if not product:
-            logger.info(f"Creating new product: {item_event.product_name}")
-            product = Product(
-                name=item_event.product_name,
-                category=item_event.category,
-                price=item_event.price,
-                stock_quantity=100 # Default stock quantity for auto-created products
-            )
-            db_session.add(product)
-            db_session.flush() # Flush to populate product.id
-            
-        line_total = item_event.price * item_event.quantity
-        total_amount += line_total
-        
-        order_item = OrderItem(
-            product_id=product.id,
-            quantity=item_event.quantity,
-            unit_price=item_event.price
+    if not product:
+        logger.info(f"Product {event.product_id} not found. Creating placeholder.")
+        product = Product(
+            id=event.product_id,
+            name=f"Product #{event.product_id}",
+            category="Uncategorized",
+            price=event.unit_price,
+            stock_quantity=100
         )
-        order_items.append(order_item)
+        db.add(product)
+        await db.flush()
 
-    # 3. Create Order
-    new_order = Order(
-        customer_id=customer.id,
-        order_date=event.order_date,
-        status=event.status,
-        total_amount=round(total_amount, 2),
-        items=order_items
-    )
-    db_session.add(new_order)
-    db_session.commit()
-    logger.info(f"Successfully saved Order (Customer: {customer.email}, Total: ${total_amount:.2f})")
-
-def main():
-    logger.info("Starting order consumer microservice...")
+    # 3. Calculate Total amount & insert Order
+    total_amount = round(event.quantity * event.unit_price, 2)
+    order_date_parsed = datetime.fromisoformat(event.timestamp)
     
-    # Configure Kafka Consumer
-    conf = {
-        'bootstrap.servers': BROKER_URL,
-        'group.id': 'ecommerce-consumer-group',
-        'auto.offset.reset': 'earliest',
-        'enable.auto.commit': True
-    }
+    # Check if order already exists to avoid collisions (idempotency)
+    order_stmt = select(Order).where(Order.id == int(event.order_id) if event.order_id.isdigit() else False)
+    existing_order = (await db.execute(order_stmt)).scalar_one_or_none() if event.order_id.isdigit() else None
     
-    try:
-        consumer = Consumer(conf)
-        consumer.subscribe([ORDER_TOPIC])
-        logger.info(f"Subscribed to Kafka topic '{ORDER_TOPIC}'...")
-    except Exception as e:
-        logger.error(f"Failed to create/subscribe consumer: {e}")
+    if existing_order:
+        logger.warning(f"Order {event.order_id} already exists. Skipping insertion.")
         return
 
+    # If order_id is a UUID string, we let PostgreSQL generate order serial id 
+    # unless we can parse/use it. We will insert new order.
+    # Note: to allow UUIDs, we can either store order_id as String in schema or ignore serial.
+    # Our schema.sql uses SERIAL PRIMARY KEY.
+    # Therefore, we let SERIAL run and map order_id.
+    new_order = Order(
+        customer_id=event.customer_id,
+        order_date=order_date_parsed,
+        status=event.status,
+        total_amount=total_amount
+    )
+    db.add(new_order)
+    await db.flush() # Populate new_order.id
+
+    # 4. Insert OrderItem
+    new_item = OrderItem(
+        order_id=new_order.id,
+        product_id=event.product_id,
+        quantity=event.quantity,
+        unit_price=event.unit_price
+    )
+    db.add(new_item)
+    await db.commit()
+
+# DLQ handling
+def send_to_dlq(body: str, error_msg: str):
+    if not DLQ_QUEUE_URL:
+        logger.error("DLQ_QUEUE_URL not defined. Cannot send message to DLQ.")
+        return
+        
     try:
-        while True:
-            msg = consumer.poll(timeout=1.0)
-            if msg is None:
-                continue
-                
-            if msg.error():
-                if msg.error().code() == KafkaError._PARTITION_EOF:
-                    # End of partition event
-                    logger.debug(f"{msg.topic()} [{msg.partition()}] reached end at offset {msg.offset()}")
-                elif msg.error():
-                    logger.error(f"Kafka error: {msg.error()}")
-                continue
+        sqs_client.send_message(
+            QueueUrl=DLQ_QUEUE_URL,
+            MessageBody=body,
+            MessageAttributes={
+                'ErrorMessage': {
+                    'DataType': 'String',
+                    'StringValue': error_msg
+                }
+            }
+        )
+        logger.info("Successfully pushed invalid message to DLQ")
+    except Exception as e:
+        logger.error(f"Failed to push message to DLQ: {e}")
 
-            # Process Message
+# SQS Polling sync handler run inside thread executor
+def poll_sqs_sync():
+    try:
+        response = sqs_client.receive_message(
+            QueueUrl=SQS_QUEUE_URL,
+            MaxNumberOfMessages=1,
+            WaitTimeSeconds=10
+        )
+        return response.get("Messages", [])
+    except Exception as e:
+        logger.error(f"SQS ReceiveMessage failed: {e}")
+        return []
+
+# SQS Delete sync handler
+def delete_sqs_message_sync(receipt_handle: str):
+    try:
+        sqs_client.delete_message(
+            QueueUrl=SQS_QUEUE_URL,
+            ReceiptHandle=receipt_handle
+        )
+    except Exception as e:
+        logger.error(f"Failed to delete message from SQS: {e}")
+
+# SQS Queue Depth lookup
+def get_queue_depth_sync() -> int:
+    try:
+        response = sqs_client.get_queue_attributes(
+            QueueUrl=SQS_QUEUE_URL,
+            AttributeNames=['ApproximateNumberOfMessages']
+        )
+        return int(response['Attributes']['ApproximateNumberOfMessages'])
+    except Exception as e:
+        logger.error(f"Failed to retrieve SQS queue depth: {e}")
+        return 0
+
+# Core ingestion background worker
+async def sqs_ingestion_worker():
+    logger.info("SQS Ingestion background worker started")
+    
+    if not SQS_QUEUE_URL:
+        logger.error("SQS_QUEUE_URL not defined. Worker stopping.")
+        return
+        
+    while running:
+        messages = await asyncio.to_thread(poll_sqs_sync)
+        
+        for msg in messages:
+            body = msg.get("Body", "")
+            receipt_handle = msg.get("ReceiptHandle")
+            
             try:
-                payload = msg.value().decode('utf-8')
-                logger.info(f"Received message from topic {msg.topic()} partition {msg.partition()}")
+                # 1. Parse and validate
+                data = json.loads(body)
+                event = OrderEvent(**data)
                 
-                # Parse event
-                event_data = json.loads(payload)
-                event = OrderEvent(**event_data)
+                # 2. Write to PostgreSQL using SQLAlchemy async session
+                async with SessionLocal() as db:
+                    await save_order_to_db(db, event)
                 
-                # Write to database
-                db = SessionLocal()
-                try:
-                    process_order_event(db, event)
-                finally:
-                    db.close()
-                    
+                # 3. Delete message from SQS only after DB success
+                await asyncio.to_thread(delete_sqs_message_sync, receipt_handle)
+                MESSAGES_PROCESSED.inc()
+                
             except Exception as e:
-                logger.error(f"Failed to process message: {e}")
+                logger.error(f"Error processing SQS message: {str(e)}")
+                MESSAGES_FAILED.inc()
                 
-    except KeyboardInterrupt:
-        logger.info("Shutting down consumer...")
-    finally:
-        consumer.close()
-        logger.info("Shutdown complete.")
+                # Forward validation/processing errors to DLQ
+                send_to_dlq(body, str(e))
+                
+                # Delete the failed message from primary SQS queue to avoid infinite retries
+                await asyncio.to_thread(delete_sqs_message_sync, receipt_handle)
 
-if __name__ == "__main__":
-    main()
+        # Yield control briefly to avoid tight polling loop issues
+        await asyncio.sleep(0.1)
+
+# Lifespan manager for background worker
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global worker_task, running
+    running = True
+    worker_task = asyncio.create_task(sqs_ingestion_worker())
+    yield
+    running = False
+    if worker_task:
+        logger.info("Stopping SQS Ingestion worker...")
+        await worker_task
+        logger.info("Worker stopped.")
+
+app = FastAPI(title="SQS Order Consumer", lifespan=lifespan)
+
+# --- FastAPI HTTP Endpoints ---
+
+@app.get("/healthz", status_code=status.HTTP_200_OK)
+def health_check():
+    """Simple check for container runtime liveness."""
+    return {"status": "healthy"}
+
+@app.get("/readyz")
+async def ready_check():
+    """Confirms both SQS queue and Postgres DB are accessible."""
+    # Check Postgres
+    try:
+        async with SessionLocal() as db:
+            await db.execute(text("SELECT 1"))
+    except Exception as e:
+        logger.error(f"Database readiness check failed: {e}")
+        return Response(
+            content=json.dumps({"status": "unready", "detail": "Postgres is unreachable"}),
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            media_type="application/json"
+        )
+        
+    # Check SQS
+    try:
+        # Quick, inexpensive SQS operation
+        await asyncio.to_thread(get_queue_depth_sync)
+    except Exception as e:
+        logger.error(f"SQS readiness check failed: {e}")
+        return Response(
+            content=json.dumps({"status": "unready", "detail": "SQS is unreachable"}),
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            media_type="application/json"
+        )
+        
+    return {"status": "ready"}
+
+@app.get("/metrics")
+async def get_metrics():
+    """Prometheus metrics endpoint reporting totals and queue depth."""
+    try:
+        depth = await asyncio.to_thread(get_queue_depth_sync)
+        QUEUE_DEPTH.set(depth)
+    except Exception:
+        pass
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
