@@ -1,165 +1,162 @@
 import os
+import sys
 import time
 import json
+import uuid
 import random
+import signal
 import logging
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 from faker import Faker
 from pydantic import BaseModel, Field
-from typing import List
-from confluent_kafka import Producer
+import boto3
 
 # Load environment variables
 load_dotenv()
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger("order-producer")
+# Structured JSON Logger Setup
+class JsonFormatter(logging.Formatter):
+    def format(self, record):
+        log_record = {
+            "timestamp": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
+            "level": record.levelname,
+            "message": record.getMessage(),
+            "logger": record.name
+        }
+        if record.exc_info:
+            log_record["exc_info"] = self.formatException(record.exc_info)
+        return json.dumps(log_record)
 
-# Faker setup
-fake = Faker()
-Faker.seed(random.randint(1, 10000))
+logger = logging.getLogger("producer")
+logger.setLevel(logging.INFO)
+log_handler = logging.StreamHandler(sys.stdout)
+log_handler.setFormatter(JsonFormatter())
+logger.addHandler(log_handler)
 
-# Pydantic models for order events
-class CustomerModel(BaseModel):
-    name: str
-    email: str
-    country: str
+# Configuration
+SQS_QUEUE_URL = os.getenv("SQS_QUEUE_URL")
+LOCALSTACK_ENDPOINT = os.getenv("LOCALSTACK_ENDPOINT")
+HEALTHCHECK_FILE_PATH = os.getenv("HEALTHCHECK_FILE_PATH", "healthcheck.txt")
 
-class OrderItemModel(BaseModel):
-    product_name: str
-    category: str
-    price: float = Field(gt=0)
-    quantity: int = Field(gt=0)
-
-class OrderEventModel(BaseModel):
-    customer: CustomerModel
-    items: List[OrderItemModel]
-    order_date: str
-    status: str
-
-# Configurable constants
-BROKER_URL = os.getenv("BROKER_URL", "localhost:9092")
-ORDER_TOPIC = os.getenv("ORDER_TOPIC", "orders")
-INTERVAL = float(os.getenv("PRODUCER_INTERVAL_SECONDS", "2.0"))
-
-# Products definitions matching seed data categories
-PRODUCT_TEMPLATES = {
-    'Electronics': [
-        ('Smartphone X', 999.99), ('Laptop Pro', 1499.50), ('Wireless Earbuds', 149.99), 
-        ('Smart Watch', 299.00), ('Bluetooth Speaker', 79.99), ('4K Monitor', 449.99)
-    ],
-    'Clothing': [
-        ('Classic T-Shirt', 24.99), ('Slim Fit Jeans', 59.99), ('Leather Jacket', 199.99), 
-        ('Running Shoes', 89.99), ('Wool Sweater', 69.99), ('Summer Dress', 49.99)
-    ],
-    'Home & Kitchen': [
-        ('Coffee Maker', 89.95), ('Air Fryer', 119.99), ('Blender', 49.99), 
-        ('Chef Knife Set', 129.99), ('Ceramic Pan', 39.99), ('Vacuum Cleaner', 179.99)
-    ],
-    'Books': [
-        ('Sci-Fi Novel', 14.99), ('History of Art', 39.99), ('Python Programming', 49.99), 
-        ('Cooking Masterclass', 29.99), ('Mystery Thriller', 12.99), ('Self-Improvement Guide', 19.99)
-    ],
-    'Sports': [
-        ('Yoga Mat', 29.99), ('Dumbbell Set', 79.99), ('Water Bottle', 19.99), 
-        ('Tennis Racket', 119.99), ('Camping Tent', 149.99), ('Backpack', 49.99)
-    ]
+# Standard Product Prices Lookup matching the database seed
+PRODUCT_PRICES = {
+    1: 965.56, 2: 958.98, 3: 770.09, 4: 288.91, 5: 732.24,
+    6: 291.24, 7: 987.89, 8: 365.56, 9: 126.0, 10: 787.21,
+    11: 600.49, 12: 720.33, 13: 753.08, 14: 861.66, 15: 1112.77,
+    16: 365.69, 17: 485.0, 18: 1218.02, 19: 827.65, 20: 604.15,
+    21: 891.88, 22: 1069.4, 23: 352.45, 24: 413.18, 25: 1150.77,
+    26: 348.74, 27: 345.98, 28: 522.81, 29: 644.6, 30: 203.77
 }
 
-COUNTRIES = ['USA', 'Canada', 'UK', 'Germany', 'France', 'Australia', 'Japan', 'India']
+# Signal Handler Flag
+running = True
 
-def delivery_report(err, msg):
-    """Callback called once message delivered or failed."""
-    if err is not None:
-        logger.error(f"Message delivery failed: {err}")
-    else:
-        logger.info(f"Message delivered to {msg.topic()} [{msg.partition()}] at offset {msg.offset()}")
+def handle_shutdown(signum, frame):
+    global running
+    logger.info(f"Signal {signum} received. Initiating graceful shutdown...")
+    running = False
 
-def generate_fake_order() -> OrderEventModel:
-    customer = CustomerModel(
-        name=fake.name(),
-        email=fake.unique.email(),
-        country=random.choice(COUNTRIES)
-    )
+# Register signal handlers for graceful shutdown
+signal.signal(signal.SIGINT, handle_shutdown)
+signal.signal(signal.SIGTERM, handle_shutdown)
+
+class OrderEvent(BaseModel):
+    order_id: str
+    customer_id: int = Field(ge=1, le=50)
+    product_id: int = Field(ge=1, le=30)
+    quantity: int = Field(ge=1, le=5)
+    unit_price: float = Field(gt=0)
+    timestamp: str
+    status: str
+
+def generate_order_event() -> OrderEvent:
+    """Generates a randomized, realistic order event matching the Pydantic schema."""
+    product_id = random.randint(1, 30)
+    unit_price = PRODUCT_PRICES.get(product_id, 19.99)
     
-    num_items = random.randint(1, 3)
-    items = []
+    # Add minor price variance of ±5%
+    price_var = random.uniform(0.95, 1.05)
+    final_price = round(unit_price * price_var, 2)
     
-    categories = list(PRODUCT_TEMPLATES.keys())
-    for _ in range(num_items):
-        cat = random.choice(categories)
-        prod_name, prod_price = random.choice(PRODUCT_TEMPLATES[cat])
-        
-        # Add random variation to prices (±10%)
-        price_var = random.uniform(0.9, 1.1)
-        final_price = round(prod_price * price_var, 2)
-        
-        items.append(
-            OrderItemModel(
-                product_name=prod_name,
-                category=cat,
-                price=final_price,
-                quantity=random.randint(1, 3)
-            )
-        )
-        
-    return OrderEventModel(
-        customer=customer,
-        items=items,
-        order_date=datetime.now(timezone.utc).isoformat(),
+    return OrderEvent(
+        order_id=str(uuid.uuid4()),
+        customer_id=random.randint(1, 50),
+        product_id=product_id,
+        quantity=random.randint(1, 5),
+        unit_price=final_price,
+        timestamp=datetime.now(timezone.utc).isoformat(),
         status="pending"
     )
 
-def main():
-    logger.info("Starting order producer microservice...")
-    logger.info(f"Connecting to Kafka broker at {BROKER_URL}...")
-    
-    # Initialize Kafka producer
-    conf = {
-        'bootstrap.servers': BROKER_URL,
-        'client.id': 'ecommerce-producer-client'
-    }
-    
+def write_healthcheck_file():
+    """Writes the current timestamp to the health check status file."""
     try:
-        producer = Producer(conf)
+        with open(HEALTHCHECK_FILE_PATH, "w") as f:
+            f.write(datetime.now(timezone.utc).isoformat())
     except Exception as e:
-        logger.error(f"Failed to create producer: {e}")
-        return
+        logger.error(f"Failed to write health check file: {e}")
 
-    logger.info(f"Successfully connected! Streaming events to topic '{ORDER_TOPIC}' every {INTERVAL}s.")
+def get_sqs_client():
+    """Initializes the SQS client, pointing to LocalStack if specified."""
+    if LOCALSTACK_ENDPOINT:
+        logger.info(f"Connecting to SQS via LocalStack at {LOCALSTACK_ENDPOINT}")
+        return boto3.client(
+            "sqs",
+            endpoint_url=LOCALSTACK_ENDPOINT,
+            aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID", "mock_key"),
+            aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY", "mock_secret"),
+            region_name=os.getenv("AWS_DEFAULT_REGION", "us-east-1")
+        )
+    else:
+        logger.info("Connecting to SQS on real AWS infrastructure")
+        return boto3.client("sqs")
+
+def main():
+    logger.info("Starting SQS order producer microservice...")
     
+    if not SQS_QUEUE_URL:
+        logger.error("SQS_QUEUE_URL environment variable is not defined. Exiting.")
+        sys.exit(1)
+        
     try:
-        while True:
+        sqs = get_sqs_client()
+    except Exception as e:
+        logger.error(f"Failed to initialize SQS client: {e}")
+        sys.exit(1)
+        
+    logger.info(f"Producing order events to SQS Queue: {SQS_QUEUE_URL}")
+    
+    while running:
+        try:
             # Generate event
-            order_event = generate_fake_order()
-            payload = order_event.model_dump_json()
+            event = generate_order_event()
+            payload = event.model_dump_json()
             
-            # Publish to topic
-            # Use customer email as partition key to keep a customer's orders ordered
-            producer.produce(
-                topic=ORDER_TOPIC,
-                key=order_event.customer.email,
-                value=payload.encode('utf-8'),
-                callback=delivery_report
+            # Send message to AWS SQS
+            sqs.send_message(
+                QueueUrl=SQS_QUEUE_URL,
+                MessageBody=payload
             )
             
-            # Trigger delivery report callbacks
-            producer.poll(0)
+            logger.info(f"Successfully sent event {event.order_id} to SQS")
             
-            time.sleep(INTERVAL)
+            # Update liveness check file
+            write_healthcheck_file()
             
-    except KeyboardInterrupt:
-        logger.info("Shutting down producer...")
-    finally:
-        # Flush any remaining messages
-        logger.info("Flushing remaining messages...")
-        producer.flush(timeout=5.0)
-        logger.info("Shutdown complete.")
+        except Exception as e:
+            logger.error(f"Error producing or sending event: {e}")
+            
+        # Randomized interval between 2 and 5 seconds
+        sleep_time = random.uniform(2.0, 5.0)
+        
+        # Sleep in small increments to respond quickly to shutdown signals
+        elapsed = 0.0
+        while running and elapsed < sleep_time:
+            time.sleep(0.2)
+            elapsed += 0.2
+            
+    logger.info("Graceful shutdown completed successfully. Exiting.")
 
 if __name__ == "__main__":
     main()
