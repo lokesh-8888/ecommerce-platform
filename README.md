@@ -1,20 +1,22 @@
-# E-commerce Platform Architecture & Deployment
+# E-Commerce Transaction Processing Platform
 
-This repository implements a production-grade, event-driven e-commerce transaction processing platform. It generates synthetic transactional streams, ingests them asynchronously via AWS SQS queue workers, writes them to a PostgreSQL database, and exposes an API layer alongside a BI connection template for Power BI dashboarding.
+[![E-commerce Platform CI/CD](https://github.com/<your-username>/<your-repo-name>/actions/workflows/ci-cd.yaml/badge.svg)](https://github.com/<your-username>/<your-repo-name>/actions/workflows/ci-cd.yaml)
+
+This repository implements a production-grade, event-driven transaction processing system designed to simulate real-world e-commerce traffic. It serves as a comprehensive portfolio project demonstrating cloud-native engineering, DevOps automation, and scalable data pipeline architectures. By combining microservice development (Python/FastAPI), asynchronous queueing (AWS SQS), Infrastructure as Code (Terraform), container orchestration (Kubernetes EKS), and Business Intelligence (Power BI), the project showcases best-practice patterns in building decoupled, highly available, and easily monitorable system backends.
 
 ---
 
-## Architecture Blueprint
+## System Architecture
 
 ```mermaid
 flowchart TD
-    subgraph Client Layer
+    subgraph Client & Analytics Layer
         PBI[Power BI Desktop / Service]
-        CURL[HTTP Clients / Frontend]
+        CURL[HTTP Clients / frontend]
     end
 
-    subgraph EKS Cluster [Kubernetes EKS - ap-south-1]
-        subgraph Pods
+    subgraph AWS EKS Cluster [EKS Compute - ap-south-1]
+        subgraph Kubernetes Pods
             Producer[Producer Pod]
             Consumer[Consumer Pods x2-5]
             API[FastAPI API Pods x2]
@@ -29,85 +31,82 @@ flowchart TD
     end
 
     %% Event Stream Flow
-    Producer -- Writes Order Events --> SQS
-    SQS -- Polls Messages --> Consumer
+    Producer -- Writes JSON Streams --> SQS
+    SQS -- Asynchronous Polling --> Consumer
     Consumer -- Writes Transactions --> RDS
-    Consumer -. Pushes Poison Messages .-> DLQ
+    Consumer -. Pushes Invalid Messages .-> DLQ
     
     %% API & Presentation Flow
     API -- Read-Only Queries --> RDS
     CURL -- GET /orders --> API
-    PBI -- Queries v_sales_summary --> RDS
+    PBI -- Queries Analytics View --> RDS
 
     %% Autoscaling
-    HPA -. Auto-scales .-> Consumer
+    HPA -. Scales based on CPU .-> Consumer
 ```
 
 ---
 
-## Directory Index
-- `services/`: Python 3.11 Microservices.
-  - [`producer/`](file:///C:/Users/omglo/.gemini/antigravity-ide/scratch/ecommerce-platform/services/producer): Randomly generates fake orders (Faker) and publishes JSON streams to SQS.
-  - [`consumer/`](file:///C:/Users/omglo/.gemini/antigravity-ide/scratch/ecommerce-platform/services/consumer): Async SQS worker validating payloads (Pydantic) and writing to PostgreSQL (SQLAlchemy async/asyncpg).
-  - [`api/`](file:///C:/Users/omglo/.gemini/antigravity-ide/scratch/ecommerce-platform/services/api): Read-only REST API endpoints for orders lookup and BI analytics.
-- `infra/`: Terraform configurations (VPC, EKS cluster, private RDS Postgres, SQS queues, ECR registries, IAM IRSA roles) defaulting to Mumbai region (`ap-south-1`).
-- `k8s/`: Kubernetes EKS resources (namespaces, configmaps, secrets, deployments, load-balancers, and HPAs).
-- `sql/`: PostgreSQL setup schemas, mock seed scripts, and reporting views.
-- `docs/`: Deployment playbooks and Power BI setup documentation.
-- `.github/workflows/`: Automated multi-stage GitHub Actions CI/CD pipeline.
+## Technical Stack & Rationale
+
+- **AWS SQS over Apache Kafka**: Selected SQS for lightweight, zero-maintenance, serverless queueing. While Kafka is ideal for event-log replayability, SQS provides simpler, cost-effective transactional queueing for decoupled worker workloads.
+- **PostgreSQL over DynamoDB**: Chosen PostgreSQL because transactional e-commerce metrics require relational consistency (ACID), foreign keys, and pre-joined database views (`v_sales_summary`) to feed downstream BI engines.
+- **FastAPI**: Used for both consumer probes and the REST API. It offers asynchronous request handling, native Pydantic schema validation, and auto-generated Swagger documentation.
+- **SQLAlchemy Async + asyncpg**: Configured with connection pooling (`pool_size=5`, `max_overflow=10`) to perform asynchronous, non-blocking PostgreSQL database transactions.
+- **LocalStack**: Used to mock AWS SQS locally, allowing developers to test AWS integrations offline with zero cloud charges.
+- **Terraform**: Establishes reusable, modular infrastructure patterns (VPC, EKS, RDS, SQS, ECR) to deploy consistent environments.
+- **Kubernetes EKS**: Deploys services with rolling rollouts, namespace segregation, non-root execution contexts, and automated horizontal scaling (HPA).
 
 ---
 
-## Local Development (Docker Orchestration)
+## Live Demo & API Documentation
 
-We configure a fully automated local development setup running SQS emulation (LocalStack v3.4) and a PostgreSQL database.
+- **Live Dashboard Link**: *[Insert public link to your demo or hosted API instance here]*
+- **Interactive API Documentation (Swagger)**: Once running, visit the interactive Swagger UI at `http://localhost:8000/docs` to test read-only endpoints (e.g. daily sales, customer lifetime value rankings, top products).
 
-### 1. Build and Launch
-Build container images and start all services in the background:
+---
+
+## Run It Yourself: Local Quick Start (Docker Compose)
+
+You can launch the entire ecosystem locally (including mock SQS queues and database seeding) in just three commands:
+
 ```powershell
-# In PowerShell (Bypassing Execution Policies if needed)
+# 1. Build service images locally
 powershell -ExecutionPolicy Bypass -File .\dev.ps1 build
+
+# 2. Spin up database, localstack, SQS queues, and services
 powershell -ExecutionPolicy Bypass -File .\dev.ps1 start
 
-# Tailing service log streams
-powershell -ExecutionPolicy Bypass -File .\dev.ps1 logs
-```
-
-### 2. Verify End-to-End Operation
-Verify that SQS messages are processed, and querying the API `/orders` endpoint returns live database transactions:
-```powershell
+# 3. Verify the system is processing live data by calling the REST API
 Invoke-RestMethod -Uri http://127.0.0.1:8000/orders?limit=5
 ```
 
-### 3. Tear Down Environment
-Stop running containers and wipe all local databases and queue data volumes:
-```powershell
-powershell -ExecutionPolicy Bypass -File .\dev.ps1 down
-```
+*To stop running containers and wipe local data volumes: `powershell -ExecutionPolicy Bypass -File .\dev.ps1 down`*
 
 ---
 
-## Production AWS/EKS Deployment
+## Full Cloud Deployment
 
-Deploy this architecture to AWS using Terraform and Kubernetes:
+For enterprise-grade cloud deployments:
+- **Infrastructure Provisioning**: Follow [infra/README.md](file:///C:/Users/omglo/.gemini/antigravity-ide/scratch/ecommerce-platform/infra/README.md) to launch the VPC, EKS cluster, and RDS database in AWS Mumbai (`ap-south-1`) via Terraform.
+- **Kubernetes Orchestration**: Follow [k8s/README.md](file:///C:/Users/omglo/.gemini/antigravity-ide/scratch/ecommerce-platform/k8s/README.md) to configure namespace, secrets, configmaps, and apply deployments with HPAs.
+- **Lightweight Alternative**: Follow [infra-demo/README.md](file:///C:/Users/omglo/.gemini/antigravity-ide/scratch/ecommerce-platform/infra-demo/README.md) to deploy the entire stack to a single cheap EC2 instance running Nginx as a reverse proxy (~$5/month).
 
-1. **Deploy AWS Infrastructure**:
-   Follow instructions in [infra/README.md](file:///C:/Users/omglo/.gemini/antigravity-ide/scratch/ecommerce-platform/infra/README.md):
-   ```bash
-   cd infra/
-   terraform init
-   terraform apply
-   ```
-2. **Configure Kubernetes (kubectl)**:
-   Connect to your EKS cluster:
-   ```bash
-   aws eks update-kubeconfig --region ap-south-1 --name ecommerce-platform
-   ```
-3. **Deploy Kubernetes Manifests**:
-   Follow instructions in [k8s/README.md](file:///C:/Users/omglo/.gemini/antigravity-ide/scratch/ecommerce-platform/k8s/README.md) to apply namespaces, credentials, and deployments:
-   ```bash
-   kubectl apply -f k8s/namespace.yaml
-   # ... inject secrets and apply configurations ...
-   ```
-4. **Connect Power BI**:
-   Follow instructions in [docs/powerbi-setup.md](file:///C:/Users/omglo/.gemini/antigravity-ide/scratch/ecommerce-platform/docs/powerbi-setup.md) to consume the `v_sales_summary` SQL view and build reporting visuals.
+---
+
+## What I'd Improve with More Time
+
+1. **KEDA-based Autoscaling**: Instead of scaling the consumer pods based on standard CPU utilization (lagging indicator), integrate KEDA (Kubernetes Event-driven Autoscaling) to scale pods dynamically based on the exact message depth of the AWS SQS queue.
+2. **OpenTelemetry Observability**: Add OpenTelemetry tracing instrumentation to trace transaction spans from the local producer, through SQS headers, to consumer database inserts, and output them to a dashboard (e.g. Grafana Tempo).
+3. **Multi-AZ RDS & Read Replicas**: For production workloads, configure the RDS database with Multi-AZ replication to survive availability zone failures. Add read replicas to scale the analytics REST API read operations without loading the primary write database.
+4. **GitOps & Blue-Green Deployments**: Introduce ArgoCD for GitOps-driven reconciliations of k8s manifests, and configure AWS ALB Ingress Controller to support blue-green deployment switches to prevent service disruptions.
+
+---
+
+## Visuals & Screenshots
+
+### Power BI Executive Analytics Dashboard
+*Placeholder: [Insert Power BI screenshot here]*
+
+### Interactive OpenAPI (Swagger) Documentation
+*Placeholder: [Insert FastAPI Swagger screenshot here]*
