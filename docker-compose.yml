@@ -54,6 +54,7 @@ services:
       - AWS_ACCESS_KEY_ID=mock_key
       - AWS_SECRET_ACCESS_KEY=mock_secret
       - PRODUCER_INTERVAL_SECONDS=3.0
+      - HEALTHCHECK_FILE_PATH=/tmp/healthcheck.txt
     networks:
       - ecommerce-network
 
