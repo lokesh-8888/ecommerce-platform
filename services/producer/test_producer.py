@@ -18,7 +18,7 @@ def test_generate_order_event():
     assert 1 <= event.customer_id <= 50
     assert 1 <= event.product_id <= 30
     assert 1 <= event.quantity <= 5
-    assert event.status == "pending"
+    assert event.status in ["pending", "processing", "shipped", "delivered", "cancelled"]
     
     # Check timestamp format
     dt = datetime.fromisoformat(event.timestamp)

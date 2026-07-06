@@ -36,6 +36,6 @@ USER appuser
 
 # Liveness probe check script
 HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
-  CMD python -c "import os, datetime; st=os.stat('healthcheck.txt').st_mtime; dt=datetime.datetime.now().timestamp() - st; exit(0 if dt < 20 else 1)"
+  CMD python -c "import os, datetime; st=os.stat('/tmp/healthcheck.txt').st_mtime; dt=datetime.datetime.now().timestamp() - st; exit(0 if dt < 20 else 1)"
 
 CMD ["python", "main.py"]

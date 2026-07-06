@@ -79,6 +79,12 @@ def generate_order_event() -> OrderEvent:
     price_var = random.uniform(0.95, 1.05)
     final_price = round(unit_price * price_var, 2)
     
+    # Simulating realistic status distribution:
+    # 10% pending, 15% processing, 20% shipped, 50% delivered, 5% cancelled
+    statuses = ["pending", "processing", "shipped", "delivered", "cancelled"]
+    weights = [10, 15, 20, 50, 5]
+    simulated_status = random.choices(statuses, weights=weights, k=1)[0]
+    
     return OrderEvent(
         order_id=str(uuid.uuid4()),
         customer_id=random.randint(1, 50),
@@ -86,7 +92,7 @@ def generate_order_event() -> OrderEvent:
         quantity=random.randint(1, 5),
         unit_price=final_price,
         timestamp=datetime.now(timezone.utc).isoformat(),
-        status="pending"
+        status=simulated_status
     )
 
 def write_healthcheck_file():
