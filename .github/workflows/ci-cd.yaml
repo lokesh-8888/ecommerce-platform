@@ -1,0 +1,153 @@
+name: E-commerce Platform CI/CD
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch: # Enable manual execution trigger
+
+jobs:
+  # --- Stage 1: Lint & Test ---
+  lint-and-test:
+    name: Lint & Test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [producer, consumer, api]
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v4
+
+    - name: Set up Python 3.11
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+        cache: 'pip'
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install flake8 pytest pytest-asyncio aiosqlite httpx
+        if [ -f services/${{ matrix.service }}/requirements.txt ]; then
+          pip install -r services/${{ matrix.service }}/requirements.txt
+        fi
+
+    # Fix: SQLite greenlet DLL load failure is a Windows-only issue, 
+    # but we force install greenlet to ensure compatibility in tests.
+    - name: Install greenlet helper
+      run: pip install greenlet==3.0.3
+
+    - name: Run Flake8 Linting
+      run: |
+        # stop the build if there are Python syntax errors or undefined names
+        flake8 services/${{ matrix.service }} --count --select=E9,F63,F7,F82 --show-source --statistics
+        # exit-zero treats all errors as warnings.
+        flake8 services/${{ matrix.service }} --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+
+    - name: Run Pytest
+      env:
+        PYTHONPATH: services/${{ matrix.service }}
+        AWS_DEFAULT_REGION: us-east-1
+        AWS_ACCESS_KEY_ID: mock_key
+        AWS_SECRET_ACCESS_KEY: mock_secret
+      run: |
+        pytest services/${{ matrix.service }}/
+
+  # --- Stage 2: Build & Push to Amazon ECR ---
+  build-and-push:
+    name: Build & Push to ECR
+    needs: lint-and-test
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ secrets.AWS_REGION }}
+
+    - name: Log in to Amazon ECR
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@v2
+
+    - name: Build and Push Docker Images
+      env:
+        ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        IMAGE_TAG: ${{ github.sha }}
+      run: |
+        # Define services and their ECR repository names (matching Terraform)
+        declare -A services=( ["producer"]="ecommerce-platform-producer" ["consumer"]="ecommerce-platform-consumer" ["api"]="ecommerce-platform-api" )
+        
+        for svc in "${!services[@]}"; do
+          repo_name=${services[$svc]}
+          echo "Building image for $svc..."
+          
+          # Build ECR image
+          docker build -t $ECR_REGISTRY/$repo_name:$IMAGE_TAG -t $ECR_REGISTRY/$repo_name:latest ./services/$svc
+          
+          # Push both commit SHA and latest tags
+          docker push $ECR_REGISTRY/$repo_name:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$repo_name:latest
+        done
+
+  # --- Stage 3: Deploy to Kubernetes (EKS) ---
+  deploy:
+    name: Deploy to EKS
+    needs: build-and-push
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    # Requires manual environment approval (configured in GitHub UI)
+    environment: production
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS Credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ secrets.AWS_REGION }}
+
+    - name: Update EKS Kubeconfig
+      run: |
+        aws eks update-kubeconfig --region ${{ secrets.AWS_REGION }} --name ${{ secrets.EKS_CLUSTER_NAME }}
+
+    - name: Log in to Amazon ECR (to retrieve registry DNS)
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@v2
+
+    - name: Substitute Container Images & Deploy
+      env:
+        ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        IMAGE_TAG: ${{ github.sha }}
+      run: |
+        # Replace the placeholder ECR image urls inside k8s deployment manifests with actual tagged ECR paths
+        sed -i "s|123456789012.dkr.ecr.ap-south-1.amazonaws.com/ecommerce-producer:latest|$ECR_REGISTRY/ecommerce-platform-producer:$IMAGE_TAG|g" k8s/producer/deployment.yaml
+        sed -i "s|123456789012.dkr.ecr.ap-south-1.amazonaws.com/ecommerce-consumer:latest|$ECR_REGISTRY/ecommerce-platform-consumer:$IMAGE_TAG|g" k8s/consumer/deployment.yaml
+        sed -i "s|123456789012.dkr.ecr.ap-south-1.amazonaws.com/ecommerce-api:latest|$ECR_REGISTRY/ecommerce-platform-api:$IMAGE_TAG|g" k8s/api/deployment.yaml
+        
+        # Apply all k8s resources in sequence
+        kubectl apply -f k8s/namespace.yaml
+        kubectl apply -f k8s/producer/configmap.yaml
+        kubectl apply -f k8s/consumer/configmap.yaml
+        kubectl apply -f k8s/api/configmap.yaml
+        
+        kubectl apply -f k8s/producer/deployment.yaml
+        kubectl apply -f k8s/producer/service.yaml
+        
+        kubectl apply -f k8s/consumer/deployment.yaml
+        kubectl apply -f k8s/consumer/service.yaml
+        kubectl apply -f k8s/consumer/hpa.yaml
+        
+        kubectl apply -f k8s/api/deployment.yaml
+        kubectl apply -f k8s/api/service.yaml
+        
+        # Verify rollout
+        kubectl rollout status deployment/ecommerce-api -n ecommerce --timeout=120s
+        kubectl rollout status deployment/ecommerce-consumer -n ecommerce --timeout=120s
