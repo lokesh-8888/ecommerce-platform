@@ -58,54 +58,60 @@ for i in range(1, NUM_CUSTOMERS + 1):
 # Generate Orders & Order Items
 orders_data = []
 order_items_data = []
+order_id_counter = 1
 order_item_id_counter = 1
 
 status_options = ['pending', 'processing', 'shipped', 'delivered', 'cancelled']
-# Bias status based on age of the order
-# Older orders are more likely to be delivered/shipped/cancelled, very recent orders can be pending/processing
 
-for i in range(1, NUM_ORDERS + 1):
-    customer = random.choice(customers_data)
-    # spread across the last 90 days
-    order_days_ago = random.randint(0, 90)
-    order_date = datetime.now() - timedelta(days=order_days_ago)
-    
-    # status logic based on order age
-    if order_days_ago < 2:
-        status = random.choices(status_options, weights=[0.4, 0.4, 0.1, 0.05, 0.05])[0]
-    elif order_days_ago < 7:
-        status = random.choices(status_options, weights=[0.1, 0.2, 0.5, 0.15, 0.05])[0]
-    else:
-        status = random.choices(status_options, weights=[0.01, 0.01, 0.03, 0.85, 0.10])[0]
-
-    num_items = random.randint(1, 5)
-    selected_products = random.sample(products_data, num_items)
-    
-    total_amount = 0.0
-    items_for_order = []
-    
-    for prod in selected_products:
-        quantity = random.randint(1, 4)
-        unit_price = prod['price']
-        total_amount += round(quantity * unit_price, 2)
+# Spanning the full 90-day window evenly
+for order_days_ago in range(90, -1, -1):
+    # Realistic volume per day (10 to 20 orders)
+    num_orders_today = random.randint(10, 20)
+    for _ in range(num_orders_today):
+        customer = random.choice(customers_data)
         
-        items_for_order.append({
-            'id': order_item_id_counter,
-            'order_id': i,
-            'product_id': prod['id'],
-            'quantity': quantity,
-            'unit_price': unit_price
+        # Distribute orders throughout the day evenly
+        order_date_base = datetime.now() - timedelta(days=order_days_ago)
+        random_seconds = random.randint(0, 86399)
+        order_date = order_date_base.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(seconds=random_seconds)
+        
+        # status logic based on order age
+        if order_days_ago < 2:
+            status = random.choices(status_options, weights=[0.4, 0.4, 0.1, 0.05, 0.05])[0]
+        elif order_days_ago < 7:
+            status = random.choices(status_options, weights=[0.1, 0.2, 0.5, 0.15, 0.05])[0]
+        else:
+            status = random.choices(status_options, weights=[0.01, 0.01, 0.03, 0.85, 0.10])[0]
+
+        num_items = random.randint(1, 5)
+        selected_products = random.sample(products_data, num_items)
+        
+        total_amount = 0.0
+        items_for_order = []
+        
+        for prod in selected_products:
+            quantity = random.randint(1, 4)
+            unit_price = prod['price']
+            total_amount += round(quantity * unit_price, 2)
+            
+            items_for_order.append({
+                'id': order_item_id_counter,
+                'order_id': order_id_counter,
+                'product_id': prod['id'],
+                'quantity': quantity,
+                'unit_price': unit_price
+            })
+            order_item_id_counter += 1
+            
+        orders_data.append({
+            'id': order_id_counter,
+            'customer_id': customer['id'],
+            'order_date': order_date.strftime('%Y-%m-%d %H:%M:%S+00'),
+            'status': status,
+            'total_amount': round(total_amount, 2)
         })
-        order_item_id_counter += 1
-        
-    orders_data.append({
-        'id': i,
-        'customer_id': customer['id'],
-        'order_date': order_date.strftime('%Y-%m-%d %H:%M:%S+00'),
-        'status': status,
-        'total_amount': round(total_amount, 2)
-    })
-    order_items_data.extend(items_for_order)
+        order_items_data.extend(items_for_order)
+        order_id_counter += 1
 
 # Generate SQL seed file content
 sql_lines = [

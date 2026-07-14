@@ -1,0 +1,35 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ecommerce-producer
+  namespace: ecommerce
+spec:
+  template:
+    spec:
+      containers:
+      - name: producer
+        env:
+        - name: LOCALSTACK_ENDPOINT
+          value: "http://host.docker.internal:4566"
+        - name: HEALTHCHECK_FILE_PATH
+          value: "/tmp/healthcheck.txt"
+        livenessProbe:
+          exec:
+            command:
+            - sh
+            - -c
+            - "find /tmp/healthcheck.txt -mmin -1 | grep -q ."
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ecommerce-consumer
+  namespace: ecommerce
+spec:
+  template:
+    spec:
+      containers:
+      - name: consumer
+        env:
+        - name: LOCALSTACK_ENDPOINT
+          value: "http://host.docker.internal:4566"

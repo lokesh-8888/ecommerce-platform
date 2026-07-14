@@ -1,8 +1,10 @@
 -- v_sales_summary: joins orders, order_items, products, and customers into a single flat view
+DROP VIEW IF EXISTS v_sales_summary CASCADE;
 CREATE OR REPLACE VIEW v_sales_summary AS
 SELECT 
     o.id AS order_id,
     o.order_date,
+    DATE(o.order_date) AS order_day,
     o.status,
     c.name AS customer_name,
     c.country AS customer_country,

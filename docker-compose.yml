@@ -39,24 +39,24 @@ services:
       - ecommerce-network
 
   # Microservices
-  producer:
-    build:
-      context: ./services/producer
-      dockerfile: Dockerfile
-    container_name: ecommerce-producer
-    depends_on:
-      localstack:
-        condition: service_healthy
-    environment:
-      - SQS_QUEUE_URL=http://localstack:4566/000000000000/orders
-      - LOCALSTACK_ENDPOINT=http://localstack:4566
-      - AWS_DEFAULT_REGION=us-east-1
-      - AWS_ACCESS_KEY_ID=mock_key
-      - AWS_SECRET_ACCESS_KEY=mock_secret
-      - PRODUCER_INTERVAL_SECONDS=3.0
-      - HEALTHCHECK_FILE_PATH=/tmp/healthcheck.txt
-    networks:
-      - ecommerce-network
+  # producer:
+  #   build:
+  #     context: ./services/producer
+  #     dockerfile: Dockerfile
+  #   container_name: ecommerce-producer
+  #   depends_on:
+  #     localstack:
+  #       condition: service_healthy
+  #   environment:
+  #     - SQS_QUEUE_URL=http://localstack:4566/000000000000/orders
+  #     - LOCALSTACK_ENDPOINT=http://localstack:4566
+  #     - AWS_DEFAULT_REGION=us-east-1
+  #     - AWS_ACCESS_KEY_ID=mock_key
+  #     - AWS_SECRET_ACCESS_KEY=mock_secret
+  #     - PRODUCER_INTERVAL_SECONDS=3.0
+  #     - HEALTHCHECK_FILE_PATH=/tmp/healthcheck.txt
+  #   networks:
+  #     - ecommerce-network
 
   consumer:
     build:

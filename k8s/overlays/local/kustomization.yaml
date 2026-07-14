@@ -1,0 +1,22 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+patches:
+  - path: patches/secrets.yaml
+  - path: patches/configmaps.yaml
+  - path: patches/services.yaml
+  - path: patches/deployments.yaml
+
+images:
+  - name: 123456789012.dkr.ecr.ap-south-1.amazonaws.com/ecommerce-api
+    newName: ecommerce-api
+    newTag: latest
+  - name: 123456789012.dkr.ecr.ap-south-1.amazonaws.com/ecommerce-consumer
+    newName: ecommerce-consumer
+    newTag: latest
+  - name: 123456789012.dkr.ecr.ap-south-1.amazonaws.com/ecommerce-producer
+    newName: ecommerce-producer
+    newTag: latest
